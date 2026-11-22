@@ -25,7 +25,10 @@ flowchart TD
 - **UI** – Streamlit front‑end with a chat window and a sidebar for uploading PDFs or entering NPTEL / YouTube URLs.
 - **Ingestion** – Extracts raw text from PDFs, web pages, and YouTube captions, chunks it with `RecursiveCharacterTextSplitter`, computes embeddings, and stores chunks + vectors in PostgreSQL (`pgvector`).
 - **Vector Store** – PostgreSQL with pgvector; document knowledge, conversation messages, and user memories use separate tables.
-- **Workflow** – LangGraph state‑graph clarifies follow-up queries from bounded conversation history, then retrieves documents and optional user memories before answer generation.
+- **Workflow** – LangGraph state‑graph clarifies follow-up queries from bounded conversation history (only when the message refers back, e.g. "what are *their* limits?"; standalone questions skip that LLM call), then retrieves documents and optional user memories before answer generation. The answer streams into the chat as it is generated.
+- **Hybrid retrieval** – Each question is searched two ways: by embedding similarity (HNSW index) and by Postgres full-text keyword match. The two rankings are merged with Reciprocal Rank Fusion, so exact terms (names, formulas, acronyms) are found even when the embedding misses them.
+- **Re-ingesting** a source (same PDF file name or URL) replaces its old chunks instead of duplicating them. PDFs are cited by file name. Web page ingestion only fetches public `http(s)` addresses; private/internal addresses are refused.
+- **CI** – `.github/workflows/tests.yml` runs the full test suite against a pgvector Postgres on every push.
 - **LLM** – Google Gemini (`gemini‑2.5‑flash`) by default, with optional OpenAI or a local model via Ollama.
 - **Embedding** – Default free local model (`sentence‑transformers/all‑MiniLM‑L6‑v2` or `BAAI/bge‑small‑en‑v1.5`).  Switch to OpenAI embeddings (`text‑embedding‑3‑small`) via an env variable.
 - PDF ingestion stores the original one-based page number with each chunk. Answers include page references when available, and the Sources expander shows the page and retrieved excerpt. Non-PDF sources and existing PDF chunks without page metadata do not show a page number; re-ingest older PDFs to add page citations.

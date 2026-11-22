@@ -1,4 +1,5 @@
 import os
+import re
 from typing import List, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -42,6 +43,35 @@ def get_llm():
     raise ValueError(f"Unsupported LLM_PROVIDER: {provider}")
 
 
+# Words that point back at earlier turns ("what are *their* limits?", "explain *more*").
+_FOLLOW_UP = re.compile(
+    r"\b(it|its|they|them|their|theirs|this|that|these|those|he|him|his|she|her|"
+    r"former|latter|above|previous|earlier|same|more|else|another|again|also|"
+    r"too|instead|why|example|elaborate|continue)\b",
+    re.IGNORECASE,
+)
+
+
+def needs_rewrite(query: str) -> bool:
+    """Whether a message likely depends on earlier turns to make sense on its own.
+
+    shortcut: keyword heuristic; a standalone question with one of these words
+    still gets rewritten (harmless, just one extra LLM call).
+    """
+    return len(query.split()) <= 3 or bool(_FOLLOW_UP.search(query))
+
+
+def message_text(content) -> str:
+    """Return the text of a chat model message (a string or a list of content blocks)."""
+    if isinstance(content, list):
+        return "".join(
+            block.get("text", "") if isinstance(block, dict) else str(block)
+            for block in content
+            if isinstance(block, (dict, str))
+        )
+    return content if isinstance(content, str) else ""
+
+
 def analyze_query(state: RAGState) -> dict:
     return {"query": state["query"]}
 
@@ -49,7 +79,7 @@ def analyze_query(state: RAGState) -> dict:
 def resolve_follow_up(state: RAGState) -> dict:
     """Rewrite follow-ups as standalone retrieval queries using bounded history."""
     history = state.get("chat_history") or []
-    if not history:
+    if not history or not needs_rewrite(state["query"]):
         return {"retrieval_query": state["query"]}
 
     prompt = ChatPromptTemplate.from_messages(
@@ -72,16 +102,12 @@ def resolve_follow_up(state: RAGState) -> dict:
         if item.get("role") in ("user", "assistant")
         and isinstance(item.get("content"), str)
     ]
-    response = get_llm().invoke(
-        prompt.format_messages(history=messages, query=state["query"])
-    ).content
-    if isinstance(response, list):
-        response = "".join(
-            block.get("text", "")
-            for block in response
-            if isinstance(block, dict) and isinstance(block.get("text"), str)
-        )
-    if not isinstance(response, str) or not response.strip():
+    response = message_text(
+        get_llm().invoke(
+            prompt.format_messages(history=messages, query=state["query"])
+        ).content
+    )
+    if not response.strip():
         raise ValueError("The model returned an empty follow-up search query.")
     return {"retrieval_query": response.strip()}
 
@@ -152,7 +178,7 @@ def generate_answer(state: RAGState) -> dict:
         memory_context=memory_context or "No relevant previous conversations.",
         question=state["query"],
     )
-    answer = get_llm().invoke(messages).content
+    answer = message_text(get_llm().invoke(messages).content)
     return {"answer": answer}
 
 

@@ -7,6 +7,8 @@ from langchain_core.documents import Document
 
 from backend.workflow import (
     generate_answer,
+    message_text,
+    needs_rewrite,
     resolve_follow_up,
     retrieve_docs,
     workflow,
@@ -42,6 +44,33 @@ class FollowUpRetrievalTests(unittest.TestCase):
 
         self.assertEqual(result["retrieval_query"], "Explain transformers.")
         get_llm.assert_not_called()
+
+    def test_standalone_follow_up_skips_the_rewrite_call(self):
+        state = {
+            "query": "Explain gradient descent with momentum in neural networks.",
+            "chat_history": [
+                {"role": "user", "content": "Explain transformers."},
+                {"role": "assistant", "content": "Transformers use attention."},
+            ],
+        }
+        with patch("backend.workflow.get_llm") as get_llm:
+            result = resolve_follow_up(state)
+
+        self.assertEqual(result["retrieval_query"], state["query"])
+        get_llm.assert_not_called()
+
+    def test_short_or_referring_messages_need_a_rewrite(self):
+        for query in ("Why?", "Give an example", "What are its limitations compared to RNNs?"):
+            with self.subTest(query=query):
+                self.assertTrue(needs_rewrite(query))
+        self.assertFalse(needs_rewrite("What is the bias variance tradeoff in statistics?"))
+
+    def test_list_content_from_the_model_becomes_plain_text(self):
+        self.assertEqual(
+            message_text([{"type": "text", "text": "Hello "}, {"type": "text", "text": "there"}]),
+            "Hello there",
+        )
+        self.assertEqual(message_text("plain"), "plain")
 
     def test_disabling_long_term_memory_keeps_document_retrieval(self):
         with (
