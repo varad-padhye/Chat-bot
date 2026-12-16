@@ -208,9 +208,52 @@ def init_db():
                         USING embedding::VECTOR;
                         """
                     )
+                # Keyword search for hybrid retrieval; Postgres keeps it in sync with text.
+                cur.execute(
+                    """
+                    ALTER TABLE documents ADD COLUMN IF NOT EXISTS tsv TSVECTOR
+                    GENERATED ALWAYS AS (to_tsvector('english', text)) STORED;
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS documents_tsv_idx
+                    ON documents USING GIN (tsv);
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS documents_source_idx
+                    ON documents (source);
+                    """
+                )
     finally:
         conn.close()
     print(" Database schema initialized")
+
+
+def ensure_vector_index(dims: int) -> None:
+    """Create an HNSW index for embeddings of the configured model's size.
+
+    The ``embedding`` column has no fixed size (so the model can be swapped), and
+    HNSW needs one, so the index is on a cast limited to rows of that size.
+    ``similarity_search`` uses the same expression so Postgres can pick the index.
+    """
+    dims = int(dims)
+    conn = get_connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    CREATE INDEX IF NOT EXISTS embeddings_hnsw_{dims}_idx
+                    ON embeddings
+                    USING hnsw ((embedding::vector({dims})) vector_cosine_ops)
+                    WHERE vector_dims(embedding) = {dims};
+                    """
+                )
+    finally:
+        conn.close()
 
 
 def _validate_user_id(user_id: str) -> None:
@@ -555,6 +598,9 @@ def upsert_chunks(
 ) -> List[int]:
     """Insert a list of ``Document`` objects (from LangChain) into the DB.
 
+    Any chunks previously stored for ``source`` are replaced in the same
+    transaction, so re-ingesting a source never duplicates it.
+
     Parameters
     ----------
     chunks: List[langchain.schema.Document]
@@ -571,6 +617,8 @@ def upsert_chunks(
     try:
         with conn:
             with conn.cursor() as cur:
+                # Embeddings go with them via ON DELETE CASCADE.
+                cur.execute("DELETE FROM documents WHERE source = %s;", (source,))
                 doc_records = [
                     (source, idx, doc.page_content, Json(doc.metadata))
                     for idx, doc in enumerate(chunks)
@@ -603,25 +651,59 @@ def upsert_chunks(
 
 
 def similarity_search(query: str, k: int = 5) -> List[Document]:
-    """Return the top matching stored chunks for a query."""
+    """Return the top chunks for a query using hybrid (meaning + keyword) search.
+
+    Two ranked candidate lists are merged with Reciprocal Rank Fusion
+    (score = sum of 1 / (60 + rank)): one by embedding similarity, one by
+    Postgres full-text match. Chunks found by both rise to the top; exact terms
+    the embedding misses (names, formulas, acronyms) can still be retrieved.
+    """
     from .embeddings import get_embedding_function
 
     query_embedding = get_embedding_function()(query)
+    dims = len(query_embedding)
     vector_literal = "[" + ",".join(str(float(value)) for value in query_embedding) + "]"
+    candidates = max(k * 4, 20)
     conn = get_connection()
     try:
         with conn.cursor() as cur:
             cur.execute(
-                """
+                f"""
+                WITH semantic AS (
+                    SELECT document_id AS id,
+                           ROW_NUMBER() OVER (ORDER BY distance) AS rank
+                    FROM (
+                        SELECT document_id,
+                               embedding::vector({dims}) <=> %s::vector({dims}) AS distance
+                        FROM embeddings
+                        WHERE vector_dims(embedding) = {dims}
+                        ORDER BY distance
+                        LIMIT %s
+                    ) AS nearest
+                ),
+                keyword AS (
+                    SELECT d.id,
+                           ROW_NUMBER() OVER (ORDER BY ts_rank_cd(d.tsv, terms.q) DESC) AS rank
+                    -- OR the query words together: questions rarely contain every term.
+                    FROM documents AS d,
+                         (SELECT CAST(replace(plainto_tsquery('english', %s)::text, '&', '|')
+                                      AS tsquery) AS q) AS terms
+                    WHERE d.tsv @@ terms.q
+                    ORDER BY ts_rank_cd(d.tsv, terms.q) DESC
+                    LIMIT %s
+                ),
+                fused AS (
+                    SELECT id, SUM(1.0 / (60 + rank)) AS score
+                    FROM (SELECT * FROM semantic UNION ALL SELECT * FROM keyword) AS ranked
+                    GROUP BY id
+                )
                 SELECT d.source, d.chunk_index, d.text, d.metadata
-                FROM documents AS d
-                JOIN embeddings AS e ON e.document_id = d.id
-                WHERE e.embedding IS NOT NULL
-                  AND vector_dims(e.embedding) = %s
-                ORDER BY e.embedding <=> %s::vector
+                FROM fused
+                JOIN documents AS d ON d.id = fused.id
+                ORDER BY fused.score DESC, d.id
                 LIMIT %s;
                 """,
-                (len(query_embedding), vector_literal, k),
+                (vector_literal, candidates, query, candidates, k),
             )
             rows = cur.fetchall()
         return [

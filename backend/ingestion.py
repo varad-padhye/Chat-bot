@@ -1,9 +1,11 @@
 import sys
 import argparse
+import ipaddress
 import re
+import socket
 from pathlib import Path
 from typing import List, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -17,7 +19,7 @@ from youtube_transcript_api._errors import (
 
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from .database import upsert_chunks
-from .embeddings import get_embedding_function
+from .embeddings import get_embedder
 
 # ---------------------------------------------------------------------------
 # Helpers for extracting raw text
@@ -40,13 +42,40 @@ def extract_pages_from_pdf(pdf_path: Path) -> List[str]:
     return [page.extract_text() or "" for page in reader.pages]
 
 
-def fetch_html(url: str) -> str:
-    """Download a web page and return its HTML content.
-    Simple GET with a short timeout; raises for non‑200.
+def _check_public_url(url: str) -> None:
+    """Reject non-HTTP(S) URLs and hosts that resolve to private/internal addresses.
+
+    The app is public, so without this anyone could make the server fetch
+    internal services (e.g. cloud metadata at 169.254.169.254).
     """
-    resp = requests.get(url, timeout=10)
-    resp.raise_for_status()
-    return resp.text
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Only http:// and https:// web page URLs can be ingested.")
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, parsed.port or None)
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve host {parsed.hostname}.") from exc
+    for info in infos:
+        if not ipaddress.ip_address(info[4][0].split("%", 1)[0]).is_global:
+            raise ValueError("URLs pointing to private or internal addresses are not allowed.")
+
+
+def fetch_html(url: str, max_redirects: int = 5) -> str:
+    """Download a public web page and return its HTML content.
+
+    Redirects are followed by hand so every hop is checked by ``_check_public_url``.
+    shortcut: DNS is resolved again by requests after the check (DNS rebinding);
+    pin the resolved IP in the connection if this ever faces hostile users at scale.
+    """
+    for _ in range(max_redirects + 1):
+        _check_public_url(url)
+        resp = requests.get(url, timeout=10, allow_redirects=False)
+        if resp.is_redirect:
+            url = urljoin(url, resp.headers["Location"])
+            continue
+        resp.raise_for_status()
+        return resp.text
+    raise ValueError("The web page redirected too many times.")
 
 
 def extract_text_from_web(url: str) -> str:
@@ -129,6 +158,7 @@ def chunk_and_store(
 
     When ``page_texts`` is provided, keep each PDF page separate and attach its
     one-based page number to every chunk from that page.
+    Re-ingesting the same ``source`` replaces its previous chunks.
     Returns a list of document IDs inserted.
     """
     if page_texts is None:
@@ -151,8 +181,7 @@ def chunk_and_store(
     if not docs:
         raise ValueError(f"No extractable text found in {source}.")
 
-    embed_fn = get_embedding_function()
-    vectors = [embed_fn(doc.page_content) for doc in docs]
+    vectors = get_embedder().embed_documents([doc.page_content for doc in docs])
     return upsert_chunks(docs, source, vectors)
 
 # ---------------------------------------------------------------------------
@@ -175,7 +204,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         page_texts = extract_pages_from_pdf(args.pdf)
         ids = chunk_and_store(
             "\n".join(page_texts),
-            source=str(args.pdf),
+            # The file name, not the path: uploads arrive via a random temp folder.
+            source=args.pdf.name,
             splitter=splitter,
             page_texts=page_texts,
         )

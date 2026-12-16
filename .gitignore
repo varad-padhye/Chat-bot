@@ -4,3 +4,5 @@
 __pycache__/
 *.py[cod]
 temp/
+evaluation_results.json
+ragas_evaluation_results.json

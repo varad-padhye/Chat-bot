@@ -7,8 +7,10 @@ from backend.database import (
     list_user_memories,
     search_user_memories,
     similarity_search,
+    upsert_chunks,
     upsert_user_memory,
 )
+from langchain_core.documents import Document
 
 
 class UserMemoryDatabaseTests(unittest.TestCase):
@@ -91,6 +93,35 @@ class UserMemoryDatabaseTests(unittest.TestCase):
         self.assertEqual(documents[0].metadata["page"], 12)
         self.assertEqual(documents[0].metadata["chunk_index"], 4)
         self.assertEqual(documents[0].page_content, "Retrieved page content.")
+
+    def test_document_retrieval_fuses_vector_and_keyword_search(self):
+        self.cursor.fetchall.return_value = []
+        with patch(
+            "backend.embeddings.get_embedding_function",
+            return_value=lambda _: [0.1, 0.2],
+        ):
+            similarity_search("bias variance", k=3)
+
+        sql, parameters = self.cursor.execute.call_args.args
+        self.assertIn("<=>", sql)
+        self.assertIn("plainto_tsquery", sql)
+        self.assertIn("vector(2)", sql)
+        self.assertEqual(parameters[2], "bias variance")
+        self.assertEqual(parameters[-1], 3)
+
+    def test_reingesting_a_source_replaces_its_old_chunks(self):
+        with patch(
+            "backend.database.execute_values", return_value=[(7,)]
+        ) as insert:
+            ids = upsert_chunks(
+                [Document(page_content="New text", metadata={})], "notes.pdf", [[0.1]]
+            )
+
+        self.assertEqual(ids, [7])
+        sql, parameters = self.cursor.execute.call_args_list[0].args
+        self.assertIn("DELETE FROM documents WHERE source = %s", sql)
+        self.assertEqual(parameters, ("notes.pdf",))
+        self.assertEqual(insert.call_count, 2)
 
     def test_memory_management_is_user_scoped(self):
         self.cursor.fetchall.return_value = [

@@ -1,3 +1,4 @@
+import itertools
 import logging
 import os
 import tempfile
@@ -47,6 +48,7 @@ from backend.database import (
     create_conversation,
     delete_conversation,
     delete_user_memory,
+    ensure_vector_index,
     get_conversation_messages,
     init_db,
     list_conversations,
@@ -57,7 +59,7 @@ from backend.database import (
 from backend.embeddings import get_embedding_function
 from backend.ingestion import main as ingest_main
 from backend.memory import remember_user_message
-from backend.workflow import workflow
+from backend.workflow import message_text, workflow
 
 RAG_USER_ID = os.getenv("RAG_USER_ID", "default").strip() or "default"
 SOURCE_CONTEXT_MARKER = "\n\n---\n\n**Sources and retrieved context**\n"
@@ -120,7 +122,8 @@ def initialize_database() -> bool:
 @st.cache_resource(show_spinner="Loading the embedding model...")
 def warm_embedding_model() -> bool:
     # Load (and on a fresh server, download) the model once at startup, not on someone's first question.
-    get_embedding_function()
+    dims = len(get_embedding_function()("dimension probe"))
+    ensure_vector_index(dims)
     return True
 
 
@@ -379,9 +382,19 @@ if user_query := st.chat_input("Ask a question about your notes …"):
         st.write(user_query)
 
     with st.chat_message("assistant"):
-        with st.spinner("Thinking... searching your notes and preparing an answer."):
-            try:
-                result = workflow.invoke(
+        result = {}
+
+        def answer_tokens(events):
+            """Yield answer tokens as they arrive; keep the final graph state in ``result``."""
+            for mode, payload in events:
+                if mode == "values":
+                    result.update(payload)
+                elif payload[1].get("langgraph_node") == "generate":
+                    yield message_text(payload[0].content)
+
+        try:
+            tokens = answer_tokens(
+                workflow.stream(
                     {
                         "query": user_query,
                         "chat_history": history,
@@ -390,31 +403,39 @@ if user_query := st.chat_input("Ask a question about your notes …"):
                         "use_memory": use_memory,
                     },
                     config={"configurable": {"thread_id": active_thread_id}},
+                    stream_mode=["messages", "values"],
                 )
-                answer = result.get("answer")
-                if not isinstance(answer, str) or not answer.strip():
-                    raise ValueError("The workflow did not return an answer.")
-            except (psycopg2.Error, ValueError):
-                logging.exception("The RAG workflow could not answer the request.")
-                st.error(
-                    "The answer could not be generated. Check the selected LLM "
-                    "provider, its API key, and database availability."
-                )
-                st.info("Your question is saved in this conversation; you can retry it.")
-                st.stop()
-            except Exception:
-                logging.exception("The configured LLM or RAG workflow failed.")
-                st.error(
-                    "The answer could not be generated. Check your LLM provider "
-                    "configuration and try again."
-                )
-                st.info("Your question is saved in this conversation; you can retry it.")
-                st.stop()
+            )
+            # Spinner covers rewrite + retrieval; it goes away once the first token arrives.
+            with st.spinner("Thinking... searching your notes and preparing an answer."):
+                first = next(tokens, "")
+            st.write_stream(itertools.chain([first], tokens))
+            answer = result.get("answer")
+            if not isinstance(answer, str) or not answer.strip():
+                raise ValueError("The workflow did not return an answer.")
+        except (psycopg2.Error, ValueError):
+            logging.exception("The RAG workflow could not answer the request.")
+            st.error(
+                "The answer could not be generated. Check the selected LLM "
+                "provider, its API key, and database availability."
+            )
+            st.info("Your question is saved in this conversation; you can retry it.")
+            st.stop()
+        except Exception:
+            logging.exception("The configured LLM or RAG workflow failed.")
+            st.error(
+                "The answer could not be generated. Check your LLM provider "
+                "configuration and try again."
+            )
+            st.info("Your question is saved in this conversation; you can retry it.")
+            st.stop()
 
         answer = _with_source_context(
             answer, result.get("retrieved_docs", [])
         )
-        _render_assistant_message(answer)
+        # The answer text is already on screen; add only the sources expander.
+        with st.expander("Sources and retrieved context"):
+            st.markdown(answer.partition(SOURCE_CONTEXT_MARKER)[2])
 
     try:
         save_conversation_message(
